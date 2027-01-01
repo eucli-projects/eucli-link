@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"eucli-cli-server-base/internal/exitcode"
+	"eucli-link/internal/exitcode"
 )
 
 func TestSessionInputChannels(t *testing.T) {

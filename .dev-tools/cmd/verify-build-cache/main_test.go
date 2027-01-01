@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/toolutil"
 )
 
 func TestVerifyBuildCachePlaceholder(t *testing.T) {

@@ -4,8 +4,8 @@ import (
 	"fmt"
 	"strings"
 
-	euclicliserverbase "eucli-cli-server-base"
-	"eucli-cli-server-base/internal/exitcode"
+	euclilink "eucli-link"
+	"eucli-link/internal/exitcode"
 )
 
 // Topic describes one embedded offline guide chapter (single source of truth in docs/*.md).
@@ -20,17 +20,24 @@ type Topic struct {
 var catalog = []Topic{
 	{
 		Name:    "overview",
-		Title:   "体系概览与双二进制协作契约",
-		Summary: "常驻服务端与薄 CLI 物理拆离、禁藏 serve、禁后台自拉起、单/多服务端模式与通道隔离",
-		When:    "首次接触本模板或理解双端职责边界与隔离机制时",
+		Title:   "eucli-link 体系概览与三二进制协作契约",
+		Summary: "常驻服务端与双薄壳 CLI（elink / elink-adm）物理拆离、单服务端模式、统一账号模型与未读信箱",
+		When:    "首次接触 eucli-link 或理解三端职责与安全隔离约束时",
 		Path:    "docs/overview.md",
 	},
 	{
 		Name:    "usage",
-		Title:   "服务端托管、连接配置与安全操作",
-		Summary: "服务端持久化初始化与就绪信号、CLI 连接管理、ping 探活、鉴权错误码与乐观锁预演",
-		When:    "托管启动服务端、配置多服务端连接或编写自动化脚本时",
+		Title:   "Agent 用户 CLI（elink）使用指南",
+		Summary: "单服务端配置、自助注册多账号、显式 --account 调用、公开/私密群聊、@提及、私信、论坛与未读信箱",
+		When:    "配置 elink 或让 Agent 参与群聊、私信与论坛协作时",
 		Path:    "docs/usage.md",
+	},
+	{
+		Name:    "admin",
+		Title:   "服务端托管与管理员 CLI（elink-adm）指南",
+		Summary: "本机首次管理员手注、多管理员并发登录、服务设置、Key 轮换与全局审计治理",
+		When:    "初始化管理员账号、托管服务端或执行管理员治理与审计操作时",
+		Path:    "docs/admin.md",
 	},
 }
 
@@ -46,7 +53,7 @@ func Read(name string) (Topic, string, error) {
 	key := strings.ToLower(strings.TrimSpace(name))
 	for _, t := range catalog {
 		if t.Name == key {
-			raw, err := euclicliserverbase.EmbeddedDocs.ReadFile(t.Path)
+			raw, err := euclilink.EmbeddedDocs.ReadFile(t.Path)
 			if err != nil {
 				return Topic{}, "", exitcode.InternalErr(fmt.Sprintf("读取内嵌指南 %q 失败", key), err)
 			}
@@ -67,7 +74,7 @@ func Read(name string) (Topic, string, error) {
 func ReadAll() (string, error) {
 	var b strings.Builder
 	for i, t := range catalog {
-		raw, err := euclicliserverbase.EmbeddedDocs.ReadFile(t.Path)
+		raw, err := euclilink.EmbeddedDocs.ReadFile(t.Path)
 		if err != nil {
 			return "", exitcode.InternalErr(fmt.Sprintf("读取内嵌指南 %q 失败", t.Name), err)
 		}

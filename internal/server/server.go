@@ -8,43 +8,36 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/protocol"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
+	"eucli-link/internal/protocol"
 )
 
 const maxRequestBodyBytes = 1 * 1024 * 1024
 
-// HandlerSet holds the physically isolated External API mux and Admin channel mux.
-// Neither mux exposes routes belonging to the other channel.
+// HandlerSet holds the physically isolated External API mux and Loopback Admin channel mux.
 type HandlerSet struct {
 	ExternalHandler http.Handler
 	AdminHandler    http.Handler
 }
 
-type sampleState struct {
-	mu   sync.RWMutex
-	note string
-	rev  int64
-}
-
 // NewHandlerSet builds isolated External and Admin HTTP handlers.
 // Fails fast if prerequisite auth key or listener config is invalid.
-func NewHandlerSet(cfg Config) (*HandlerSet, error) {
+func NewHandlerSet(holder *ConfigHolder, st *Store) (*HandlerSet, error) {
+	cfg := holder.Snapshot()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
-	st := &sampleState{}
 	ver := exitcode.AppVersion()
 
 	extMux := http.NewServeMux()
-	// Uniform JSON 404 fallback on unknown routes (matches protocol.ErrorEnvelope contract).
 	extMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "路由不存在")
 	})
-	// Public read-only liveness probe: never leaks plaintext auth key.
 	extMux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
@@ -62,38 +55,21 @@ func NewHandlerSet(cfg Config) (*HandlerSet, error) {
 	apiMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "API 路由不存在")
 	})
-	apiMux.HandleFunc("/api/v1/ping", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "仅支持 GET")
-			return
-		}
+	apiMux.HandleFunc("GET /api/v1/ping", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, protocol.PingResponse{
 			OK:      true,
 			Version: ver,
 			Service: identity.ServerBinName,
 		})
 	})
-	apiMux.HandleFunc("/api/v1/info", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "仅支持 GET")
-			return
-		}
-		st.mu.RLock()
-		resp := protocol.InfoResponse{
-			Service: identity.ServerBinName,
-			Version: ver,
-			Note:    st.note,
-			Rev:     st.rev,
-		}
-		st.mu.RUnlock()
-		writeJSON(w, http.StatusOK, resp)
-	})
-	apiMux.HandleFunc("/api/v1/note", func(w http.ResponseWriter, r *http.Request) {
-		handleUpdateNote(w, r, st)
-	})
-	extMux.Handle("/api/v1/", requireBearer(cfg.AuthKey, apiMux))
+
+	registerAuthRoutes(apiMux, st)
+	registerGroupRoutes(apiMux, st)
+	registerDMRoutes(apiMux, st)
+	registerForumRoutes(apiMux, st)
+	registerAdminRoutes(apiMux, holder, st, ver)
+
+	extMux.Handle("/api/v1/", requireDynamicBearer(holder, apiMux))
 
 	adminMux := http.NewServeMux()
 	adminMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
@@ -105,11 +81,12 @@ func NewHandlerSet(cfg Config) (*HandlerSet, error) {
 			writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "仅支持 GET")
 			return
 		}
+		snap := holder.Snapshot()
 		writeJSON(w, http.StatusOK, protocol.AdminStatusResponse{
 			Channel:        "admin",
 			Service:        identity.ServerBinName,
 			Version:        ver,
-			ExternalListen: cfg.Listen,
+			ExternalListen: snap.Listen,
 			AuthConfigured: true,
 		})
 	})
@@ -118,45 +95,6 @@ func NewHandlerSet(cfg Config) (*HandlerSet, error) {
 		ExternalHandler: extMux,
 		AdminHandler:    adminMux,
 	}, nil
-}
-
-func handleUpdateNote(w http.ResponseWriter, r *http.Request, st *sampleState) {
-	if r.Method != http.MethodPut {
-		w.Header().Set("Allow", http.MethodPut)
-		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "仅支持 PUT")
-		return
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_BODY", "读取请求体失败")
-		return
-	}
-	if len(raw) > maxRequestBodyBytes {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "请求体超出上限")
-		return
-	}
-	var req protocol.UpdateNoteRequest
-	if err := json.Unmarshal(raw, &req); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", "请求体 JSON 格式错误")
-		return
-	}
-
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if req.ExpectedRev != nil && st.rev != *req.ExpectedRev {
-		writeJSONError(w, http.StatusConflict, "VERSION_CONFLICT", fmt.Sprintf("版本冲突：期望 %d，当前 %d", *req.ExpectedRev, st.rev))
-		return
-	}
-	nextRev := st.rev + 1
-	if !req.DryRun {
-		st.note = req.Note
-		st.rev = nextRev
-	}
-	writeJSON(w, http.StatusOK, protocol.UpdateNoteResponse{
-		Note:   req.Note,
-		Rev:    nextRev,
-		DryRun: req.DryRun,
-	})
 }
 
 func newHTTPServer(baseCtx context.Context, handler http.Handler) *http.Server {
@@ -189,13 +127,13 @@ func shutdownAll(servers ...*http.Server) {
 	wg.Wait()
 }
 
-// Serve binds the validated external (and optional admin) listeners, emits the readiness signal on stdout,
-// and serves until ctx is cancelled with concurrent graceful shutdown and zero goroutine leaks.
-func Serve(ctx context.Context, cfg Config, stdout io.Writer) error {
-	handlers, err := NewHandlerSet(cfg)
+// Serve binds validated listeners, emits EUCLI_LINK_READY on stdout, and serves until ctx cancellation.
+func Serve(ctx context.Context, holder *ConfigHolder, st *Store, stdout io.Writer) error {
+	handlers, err := NewHandlerSet(holder, st)
 	if err != nil {
 		return err
 	}
+	cfg := holder.Snapshot()
 
 	extLn, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
@@ -237,7 +175,6 @@ func Serve(ctx context.Context, cfg Config, stdout io.Writer) error {
 		startListener(adminSrv, adminLn)
 	}
 
-	// Deterministic readiness signal for external host supervision; never prints auth key.
 	readyLine := fmt.Sprintf("%s listen=http://%s", identity.ReadySignalPrefix, extLn.Addr().String())
 	if adminLn != nil {
 		readyLine += fmt.Sprintf(" admin=http://%s", adminLn.Addr().String())
@@ -256,6 +193,47 @@ func Serve(ctx context.Context, cfg Config, stdout io.Writer) error {
 	return runErr
 }
 
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) bool {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBodyBytes+1))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_BODY", "读取请求体失败")
+		return false
+	}
+	if len(raw) > maxRequestBodyBytes {
+		writeJSONError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "请求体超出上限")
+		return false
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", "请求体 JSON 格式错误")
+		return false
+	}
+	return true
+}
+
+func parseInt64Query(r *http.Request, key string) int64 {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
+func parseIntQuery(r *http.Request, key string) int {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0
+	}
+	return v
+}
+
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
@@ -264,4 +242,24 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 
 func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, protocol.ErrorEnvelope{Code: code, Message: msg})
+}
+
+func writeAppError(w http.ResponseWriter, err error) {
+	appErr := exitcode.FromError(err)
+	status := http.StatusInternalServerError
+	switch appErr.ExitCode {
+	case exitcode.InvalidArgument:
+		status = http.StatusBadRequest
+	case exitcode.NotFound:
+		status = http.StatusNotFound
+	case exitcode.Conflict:
+		status = http.StatusConflict
+	case exitcode.AuthFailed:
+		if appErr.Code == "FORBIDDEN" {
+			status = http.StatusForbidden
+		} else {
+			status = http.StatusUnauthorized
+		}
+	}
+	writeJSONError(w, status, appErr.Code, appErr.Message)
 }

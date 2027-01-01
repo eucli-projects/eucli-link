@@ -11,10 +11,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
-	"eucli-cli-server-base/internal/datadir"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
+	"eucli-link/internal/datadir"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
 )
 
 const (
@@ -24,13 +25,56 @@ const (
 	maxPort                 = 65535
 )
 
-// Config persists the fixed listen address, optional isolated admin listener, and Bearer auth key.
+// Config persists the fixed listen address, optional isolated admin listener, and Bearer access key.
 // Never uses ephemeral per-restart random ports (port 0 is strictly forbidden) or one-shot tokens.
 type Config struct {
 	SchemaVersion int    `json:"schemaVersion"`
 	Listen        string `json:"listen"`
 	AdminListen   string `json:"adminListen,omitempty"`
 	AuthKey       string `json:"authKey"`
+}
+
+// ConfigHolder provides concurrency-safe live reads and atomic rotation of the server access key.
+type ConfigHolder struct {
+	mu  sync.RWMutex
+	dir datadir.Resolved
+	cfg Config
+}
+
+func NewConfigHolder(dir datadir.Resolved, cfg Config) *ConfigHolder {
+	return &ConfigHolder{dir: dir, cfg: cfg}
+}
+
+func (h *ConfigHolder) Snapshot() Config {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.cfg
+}
+
+func (h *ConfigHolder) AuthKey() string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	return h.cfg.AuthKey
+}
+
+// RotateAuthKey generates a new random 256-bit Bearer access key and persists server.json atomically.
+func (h *ConfigHolder) RotateAuthKey(dryRun bool) (string, error) {
+	newKey, err := generateAuthKey()
+	if err != nil {
+		return "", exitcode.InternalErr("生成随机鉴权密钥失败", err)
+	}
+	if dryRun {
+		return newKey, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	next := h.cfg
+	next.AuthKey = newKey
+	if err := saveConfig(h.dir, next); err != nil {
+		return "", err
+	}
+	h.cfg = next
+	return newKey, nil
 }
 
 // Validate checks that prerequisite bind addresses, loopback admin isolation, and auth key
@@ -55,10 +99,7 @@ func (c Config) Validate() error {
 			return exitcode.ConfigErr("SERVER_CONFIG_INVALID", "管理通道与外部通道严禁冲突占用同一监听端口/地址", nil)
 		}
 	}
-	if err := validateAuthKey(c.AuthKey); err != nil {
-		return err
-	}
-	return nil
+	return validateAuthKey(c.AuthKey)
 }
 
 func validateAuthKey(key string) error {
@@ -125,7 +166,6 @@ func listenersConflict(hostA string, portA int, hostB string, portB int) bool {
 }
 
 // InitConfig initializes a brand-new server data directory with persistent config and 0600 auth key.
-// Fails fast with ALREADY_INITIALIZED (exit 6) if server.json already exists.
 func InitConfig(dir datadir.Resolved, listenOverride, adminOverride string) (Config, error) {
 	cfgPath := filepath.Join(dir.Path, identity.ServerConfigFile)
 	if _, err := os.Stat(cfgPath); err == nil {
@@ -158,9 +198,6 @@ func InitConfig(dir datadir.Resolved, listenOverride, adminOverride string) (Con
 }
 
 // LoadOrInitConfig loads persisted server.json (reusing exact port and auth key across restarts).
-// If server.json does not exist yet:
-//   - when requireExisting is true, fails fast with AUTH_NOT_READY (exit 3) without binding any port;
-//   - otherwise cold-initializes and persists server.json atomically.
 func LoadOrInitConfig(dir datadir.Resolved, listenOverride, adminOverride string, requireExisting bool) (Config, bool, error) {
 	cfgPath := filepath.Join(dir.Path, identity.ServerConfigFile)
 	raw, err := os.ReadFile(cfgPath)
@@ -206,4 +243,28 @@ func generateAuthKey() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(buf), nil
+}
+
+func generateToken(prefix string) (string, error) {
+	buf := make([]byte, 24)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}
+
+func generateID(prefix string) (string, error) {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return prefix + hex.EncodeToString(buf), nil
+}
+
+func maskSecret(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= 4 {
+		return "****"
+	}
+	return "****" + trimmed[len(trimmed)-4:]
 }

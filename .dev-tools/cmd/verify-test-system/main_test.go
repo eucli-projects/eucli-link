@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/toolutil"
 )
 
 func TestSelfRepoPassesMetaAuditCleanly(t *testing.T) {

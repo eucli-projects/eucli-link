@@ -1,0 +1,20 @@
+{
+  "id": "elink",
+  "name": "elink",
+  "description": "eucli-link 面向 Agent 与普通账号的薄壳 CLI（群聊、私信、论坛、未读提醒信箱）",
+  "versionSource": "version.json",
+  "package": {
+    "windowsExecutable": "elink.exe",
+    "linuxExecutable": "elink",
+    "include": [
+      "README.md",
+      "CHANGELOG.md",
+      "docs/README.md",
+      "docs/overview.md",
+      "docs/usage.md"
+    ]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}

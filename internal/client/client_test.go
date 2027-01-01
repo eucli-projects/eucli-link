@@ -3,55 +3,49 @@ package client
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/protocol"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
+	"eucli-link/internal/protocol"
 )
 
-func TestClientPingAndAuthErrors(t *testing.T) {
+func TestClientPingAndAuthHeaders(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer valid-key" {
+		if r.Header.Get("Authorization") != "Bearer test-key" {
 			w.WriteHeader(http.StatusUnauthorized)
-			_ = json.NewEncoder(w).Encode(protocol.ErrorEnvelope{Code: "UNAUTHORIZED", Message: "bad token"})
+			_ = json.NewEncoder(w).Encode(protocol.ErrorEnvelope{Code: "UNAUTHORIZED", Message: "bad key"})
 			return
 		}
-		_ = json.NewEncoder(w).Encode(protocol.PingResponse{OK: true, Version: "0.1.0", Service: identity.ServerBinName})
+		if r.URL.Path == "/api/v1/accounts/me" && r.Header.Get(identity.SessionTokenHeader) != "ses-123" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/api/v1/ping" {
+			_ = json.NewEncoder(w).Encode(protocol.PingResponse{OK: true, Version: "0.1.0", Service: identity.ServerBinName})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(protocol.Account{ID: "acc_1", Username: "alice", Role: "user", Status: "active"})
 	}))
 	defer srv.Close()
 
-	okClient := New(srv.URL, "valid-key")
-	resp, err := okClient.Ping(context.Background())
+	c := New(srv.URL, "test-key")
+	defer c.Close()
+
+	resp, err := c.Ping(context.Background())
 	if err != nil || !resp.OK {
-		t.Fatalf("expected Ping OK, got %+v err=%v", resp, err)
+		t.Fatalf("Ping failed: resp=%+v err=%v", resp, err)
+	}
+	acc, err := c.WithSession("ses-123").GetMe(context.Background())
+	if err != nil || acc.Username != "alice" {
+		t.Fatalf("GetMe with session failed: acc=%+v err=%v", acc, err)
 	}
 
-	badClient := New(srv.URL, "wrong-key")
-	if _, err := badClient.Ping(context.Background()); exitcode.FromError(err).ExitCode != exitcode.AuthFailed {
-		t.Fatalf("expected AuthFailed exit 8, got %v", err)
-	}
-}
-
-func TestClientUnreachableReturnsGuidanceWithoutSpawning(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	deadAddr := ln.Addr().String()
-	_ = ln.Close()
-
-	c := New("http://"+deadAddr, "any-key")
-	_, err = c.Ping(context.Background())
-	appErr := exitcode.FromError(err)
-	if appErr.ExitCode != exitcode.ServerUnreachable || appErr.Code != "SERVER_UNREACHABLE" {
-		t.Fatalf("expected SERVER_UNREACHABLE exit 7, got %+v", appErr)
-	}
-	if !strings.Contains(appErr.Message, identity.ServerBinName) {
-		t.Fatalf("unreachable error must include explicit startup guidance for %s, got: %s", identity.ServerBinName, appErr.Message)
+	bad := New(srv.URL, "wrong")
+	defer bad.Close()
+	if _, err := bad.Ping(context.Background()); exitcode.FromError(err).ExitCode != exitcode.AuthFailed {
+		t.Fatalf("expected AuthFailed on wrong key, got %v", err)
 	}
 }

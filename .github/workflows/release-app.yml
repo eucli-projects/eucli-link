@@ -1,0 +1,83 @@
+name: Release Service App
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '仅构建与离线校验预演（不上传 Release、不写远端索引）'
+        type: boolean
+        required: false
+        default: true
+      force:
+        description: '覆写同版本 Release 资产与索引快照'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-app-eucli-link-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Package Windows Service App
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: '^1.24.0'
+
+      - name: Run unit & contract tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build & stage Windows service-app ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP "eucli-link-app-stage"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage, (Join-Path $stage "assets") | Out-Null
+          $env:CGO_ENABLED = '0'
+          $env:GOOS = 'windows'
+          $env:GOARCH = 'amd64'
+          go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o (Join-Path $stage "eucli-link.exe") ./cmd/eucli-link
+          Copy-Item -Path "fw-app.json" -Destination (Join-Path $stage "fw-app.json")
+          Copy-Item -Path "assets\icon.svg" -Destination (Join-Path $stage "assets\icon.svg")
+          & (Join-Path $stage "eucli-link.exe") --version
+          $outDir = "release-raw-artifact"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $ver = (Get-Content "version.json" -Raw | ConvertFrom-Json).version
+          $zipPath = Join-Path $outDir "eucli-link-$ver-windows-x64.zip"
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -Force
+
+      - name: Upload raw Windows app artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: fw-app-raw
+          path: release-raw-artifact
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    name: Publish FastWindow Service App Release
+    needs: [build]
+    permissions:
+      contents: write
+    uses: eucli-projects/fast-window-release-workflows/.github/workflows/release-fw-app.yml@main
+    with:
+      app_dir: '.'
+      dry_run: ${{ inputs.dry_run }}
+      force: ${{ inputs.force }}
+    secrets:
+      INDEX_REPO_TOKEN: ${{ secrets.INDEX_REPO_TOKEN }}

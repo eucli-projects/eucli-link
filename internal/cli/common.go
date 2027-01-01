@@ -7,12 +7,12 @@ import (
 	"strconv"
 	"strings"
 
-	"eucli-cli-server-base/internal/client"
-	"eucli-cli-server-base/internal/clientcfg"
-	"eucli-cli-server-base/internal/datadir"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/ioinput"
+	"eucli-link/internal/client"
+	"eucli-link/internal/clientcfg"
+	"eucli-link/internal/datadir"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
+	"eucli-link/internal/ioinput"
 )
 
 type commonOpts struct {
@@ -22,64 +22,15 @@ type commonOpts struct {
 }
 
 type envCtx struct {
-	stdin  io.Reader
-	stdout io.Writer
-	stderr io.Writer
-	opts   commonOpts
-	mode   identity.ServerSelectionMode
+	binName  string
+	dataSpec datadir.Spec
+	stdin    io.Reader
+	stdout   io.Writer
+	stderr   io.Writer
+	opts     commonOpts
 }
 
-// Run executes the thin CLI entrypoint and returns a semantic exit code.
-func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
-	return RunWithMode(args, stdin, stdout, stderr, identity.DefaultServerMode)
-}
-
-// RunWithMode executes the thin CLI with an explicit single/multi server selection mode.
-func RunWithMode(args []string, stdin io.Reader, stdout, stderr io.Writer, mode identity.ServerSelectionMode) int {
-	env := &envCtx{stdin: stdin, stdout: stdout, stderr: stderr, mode: mode}
-	rest, showHelp, showVersion, err := parseRootFlags(args, &env.opts)
-	if err != nil {
-		return env.fail(err)
-	}
-	if showVersion {
-		return env.cmdVersion(rest)
-	}
-	if showHelp || len(rest) == 0 {
-		printRootHelp(env.stdout)
-		return exitcode.OK
-	}
-
-	sub := rest[0]
-	subArgs := rest[1:]
-	switch sub {
-	case "help":
-		return env.cmdHelp(subArgs)
-	case "version":
-		return env.cmdVersion(subArgs)
-	case "guide":
-		return env.cmdGuide(subArgs)
-	case "server":
-		return env.cmdServer(subArgs)
-	case "config":
-		return env.cmdConfig(subArgs)
-	case "ping":
-		return env.cmdPing(subArgs)
-	case "info":
-		return env.cmdInfo(subArgs)
-	case "note":
-		return env.cmdNote(subArgs)
-	case "serve":
-		return env.fail(exitcode.New(
-			exitcode.InvalidArgument,
-			"HIDDEN_SERVE_FORBIDDEN",
-			fmt.Sprintf("薄 CLI (%s) 严禁内嵌 serve 子命令；常驻服务端已物理拆离为独立二进制 %s，请由外部宿主或显式命令启动", identity.CLIBinName, identity.ServerBinName),
-		))
-	default:
-		return env.fail(exitcode.InvalidArg(fmt.Sprintf("未知子命令 %q；运行 %s --help 查看用法", sub, identity.CLIBinName)))
-	}
-}
-
-func parseRootFlags(args []string, opts *commonOpts) ([]string, bool, bool, error) {
+func parseRootFlags(binName string, args []string, opts *commonOpts) ([]string, bool, bool, error) {
 	i := 0
 	for i < len(args) {
 		tok := args[i]
@@ -100,7 +51,7 @@ func parseRootFlags(args []string, opts *commonOpts) ([]string, bool, bool, erro
 			return nil, false, false, err
 		}
 		if consumed == 0 {
-			return nil, false, false, exitcode.InvalidArg(fmt.Sprintf("未知全局选项 %q；运行 %s --help 查看用法", tok, identity.CLIBinName))
+			return nil, false, false, exitcode.InvalidArg(fmt.Sprintf("未知全局选项 %q；运行 %s --help 查看用法", tok, binName))
 		}
 		i += consumed
 	}
@@ -150,9 +101,6 @@ func parseBoolFlag(tok, name string) (bool, bool, error) {
 	return false, false, nil
 }
 
-// parseStrictValueFlag parses --flag value or --flag=value.
-// When allowDashValue is false, a space-separated value starting with "-" is rejected so missing values
-// cannot silently steal a following flag (e.g. `--data-dir --json`). Passing `--flag=-val` remains explicit.
 func parseStrictValueFlag(args []string, i int, name string, allowDashValue bool) (string, int, error) {
 	tok := args[i]
 	if tok == name {
@@ -201,6 +149,18 @@ func parseNonNegativeInt64Flag(args []string, i int, name string) (*int64, int, 
 	return &parsed, n, nil
 }
 
+func parsePositiveIntFlag(args []string, i int, name string) (int, int, error) {
+	v, n, err := parseStrictValueFlag(args, i, name, false)
+	if n == 0 || err != nil {
+		return 0, n, err
+	}
+	parsed, perr := strconv.Atoi(strings.TrimSpace(v))
+	if perr != nil || parsed <= 0 {
+		return 0, 0, exitcode.InvalidArg(name + " 必须为正整数")
+	}
+	return parsed, n, nil
+}
+
 type writeFlags struct {
 	expectedSet bool
 	expected    *int64
@@ -209,7 +169,7 @@ type writeFlags struct {
 
 func (wf *writeFlags) consume(args []string, i int, versionFlag string) (int, error) {
 	tok := args[i]
-	if tok == versionFlag || strings.HasPrefix(tok, versionFlag+"=") {
+	if versionFlag != "" && (tok == versionFlag || strings.HasPrefix(tok, versionFlag+"=")) {
 		if wf.expectedSet {
 			return 0, exitcode.InvalidArg(versionFlag + " 不得重复指定")
 		}
@@ -278,50 +238,84 @@ func (ef *endpointFlags) consume(args []string, i int) (int, error) {
 	return 0, nil
 }
 
-func (ef *endpointFlags) resolveKey(sess *ioinput.Session) (string, bool, error) {
-	return sess.ReadTextOption(ef.keyDirect, ef.keyVal, ef.keyFileSet, ef.keyFileVal, "key")
-}
-
-type targetFlags struct {
-	serverSet  bool
-	serverName string
-	endpoint   endpointFlags
-}
-
-func (tf *targetFlags) consume(args []string, i int) (int, error) {
-	tok := args[i]
-	if tok == "--server" || strings.HasPrefix(tok, "--server=") {
-		if tf.serverSet {
-			return 0, exitcode.InvalidArg("--server 不得重复指定")
-		}
-		v, n, err := parseStrictValueFlag(args, i, "--server", false)
-		if err != nil {
-			return 0, err
-		}
-		tf.serverSet = true
-		tf.serverName = v
-		return n, nil
-	}
-	return tf.endpoint.consume(args, i)
-}
-
-func (tf *targetFlags) toTargetInput(sess *ioinput.Session) (clientcfg.TargetInput, error) {
-	key, keySet, err := tf.endpoint.resolveKey(sess)
+func (ef *endpointFlags) toTargetInput(sess *ioinput.Session) (clientcfg.TargetInput, error) {
+	key, keySet, err := sess.ReadTextOption(ef.keyDirect, ef.keyVal, ef.keyFileSet, ef.keyFileVal, "key")
 	if err != nil {
 		return clientcfg.TargetInput{}, err
 	}
 	return clientcfg.TargetInput{
-		ServerSet:  tf.serverSet,
-		ServerName: tf.serverName,
-		URLSet:     tf.endpoint.urlSet,
-		URL:        tf.endpoint.urlVal,
-		KeySet:     keySet,
-		Key:        key,
+		URLSet: ef.urlSet,
+		URL:    ef.urlVal,
+		KeySet: keySet,
+		Key:    key,
 	}, nil
 }
 
-// scanFlags parses flags and optional positional args uniformly, supporting `--`, `-h/--help`,
-// common flags (`--json`, `--data-dir`), and a subcommand-specific consumer callback.
+type accountFlag struct {
+	set bool
+	val string
+}
+
+func (af *accountFlag) consume(args []string, i int) (int, error) {
+	tok := args[i]
+	if tok == "--account" || strings.HasPrefix(tok, "--account=") {
+		if af.set {
+			return 0, exitcode.InvalidArg("--account 不得重复指定")
+		}
+		v, n, err := parseStrictValueFlag(args, i, "--account", false)
+		if err != nil {
+			return 0, err
+		}
+		af.set = true
+		af.val = v
+		return n, nil
+	}
+	return 0, nil
+}
+
+type textOptionFlags struct {
+	name    string
+	dirSet  bool
+	dirVal  string
+	fileSet bool
+	fileVal string
+}
+
+func (tf *textOptionFlags) consume(args []string, i int) (int, error) {
+	tok := args[i]
+	directFlag := "--" + tf.name
+	fileFlag := "--" + tf.name + "-file"
+	if tok == directFlag || strings.HasPrefix(tok, directFlag+"=") {
+		if tf.dirSet {
+			return 0, exitcode.InvalidArg(directFlag + " 不得重复指定")
+		}
+		v, n, err := parseStrictValueFlag(args, i, directFlag, true)
+		if err != nil {
+			return 0, err
+		}
+		tf.dirSet = true
+		tf.dirVal = v
+		return n, nil
+	}
+	if tok == fileFlag || strings.HasPrefix(tok, fileFlag+"=") {
+		if tf.fileSet {
+			return 0, exitcode.InvalidArg(fileFlag + " 不得重复指定")
+		}
+		v, n, err := parseFileFlag(args, i, fileFlag)
+		if err != nil {
+			return 0, err
+		}
+		tf.fileSet = true
+		tf.fileVal = v
+		return n, nil
+	}
+	return 0, nil
+}
+
+func (tf *textOptionFlags) read(sess *ioinput.Session) (string, bool, error) {
+	return sess.ReadTextOption(tf.dirSet, tf.dirVal, tf.fileSet, tf.fileVal, tf.name)
+}
+
 func (e *envCtx) scanFlags(args []string, allowPositional bool, consume func(args []string, i int) (int, error)) ([]string, bool, error) {
 	var pos []string
 	endOfFlags := false
@@ -372,62 +366,48 @@ func (e *envCtx) scanFlags(args []string, allowPositional bool, consume func(arg
 }
 
 func (e *envCtx) resolveStore() (datadir.Resolved, *clientcfg.Store, error) {
-	resolved, err := datadir.Resolve(datadir.CLISpec(), e.opts.dataDirSet, e.opts.dataDirVal)
+	resolved, err := datadir.Resolve(e.dataSpec, e.opts.dataDirSet, e.opts.dataDirVal)
 	if err != nil {
 		return datadir.Resolved{}, nil, err
 	}
 	return resolved, clientcfg.NewStore(resolved), nil
 }
 
-func (e *envCtx) resolveClient(in clientcfg.TargetInput) (*client.Client, clientcfg.ResolvedTarget, error) {
+func (e *envCtx) resolveClient(in clientcfg.TargetInput) (*client.Client, clientcfg.ResolvedTarget, clientcfg.Config, error) {
 	_, st, err := e.resolveStore()
 	if err != nil {
-		return nil, clientcfg.ResolvedTarget{}, err
+		return nil, clientcfg.ResolvedTarget{}, clientcfg.Config{}, err
 	}
 	cfg, err := st.Load()
 	if err != nil {
-		return nil, clientcfg.ResolvedTarget{}, err
+		return nil, clientcfg.ResolvedTarget{}, clientcfg.Config{}, err
 	}
-	target, err := cfg.ResolveTarget(e.mode, in)
+	target, err := cfg.ResolveTarget(e.binName, in)
 	if err != nil {
-		return nil, clientcfg.ResolvedTarget{}, err
+		return nil, clientcfg.ResolvedTarget{}, clientcfg.Config{}, err
 	}
-	return client.New(target.URL, target.Key), target, nil
+	return client.New(target.URL, target.Key), target, cfg, nil
 }
 
-func (e *envCtx) cmdHelp(args []string) int {
-	if len(args) > 0 {
-		return e.fail(exitcode.InvalidArg("help 不接受多余参数：" + args[0]))
+func (e *envCtx) resolveAuthClient(in clientcfg.TargetInput, af accountFlag) (*client.Client, clientcfg.AccountSession, error) {
+	cli, _, cfg, err := e.resolveClient(in)
+	if err != nil {
+		return nil, clientcfg.AccountSession{}, err
 	}
-	printRootHelp(e.stdout)
-	return exitcode.OK
+	sess, err := cfg.ResolveAccount(e.binName, af.set, af.val)
+	if err != nil {
+		cli.Close()
+		return nil, clientcfg.AccountSession{}, err
+	}
+	return cli.WithSession(sess.Token), sess, nil
 }
 
-func (e *envCtx) cmdVersion(args []string) int {
-	for i := 0; i < len(args); {
-		if args[i] == "-h" || args[i] == "--help" {
-			printRootHelp(e.stdout)
-			return exitcode.OK
-		}
-		n, err := consumeCommonFlag(args, i, &e.opts)
-		if err != nil {
-			return e.fail(err)
-		}
-		if n == 0 {
-			return e.fail(exitcode.InvalidArg("version 不接受参数：" + args[i]))
-		}
-		i += n
-	}
-	ver := exitcode.AppVersion()
-	if e.opts.asJSON {
-		return e.okJSON(map[string]any{
-			"name":    identity.CLIBinName,
-			"version": ver,
-			"mode":    e.mode,
-		})
-	}
-	_, _ = fmt.Fprintf(e.stdout, "%s %s\n", identity.CLIBinName, ver)
-	return exitcode.OK
+func (e *envCtx) forbidHiddenServe() int {
+	return e.fail(exitcode.New(
+		exitcode.InvalidArgument,
+		"HIDDEN_SERVE_FORBIDDEN",
+		fmt.Sprintf("薄 CLI (%s) 严禁内嵌 serve 子命令；常驻服务端已物理拆离为独立二进制 %s，请由外部宿主或显式命令启动", e.binName, identity.ServerBinName),
+	))
 }
 
 func (e *envCtx) okJSON(data any) int {

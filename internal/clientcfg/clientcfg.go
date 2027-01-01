@@ -10,50 +10,62 @@ import (
 	"sort"
 	"strings"
 
-	"eucli-cli-server-base/internal/datadir"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
+	"eucli-link/internal/datadir"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
 )
 
 const supportedSchemaVersion = 1
 
-var serverNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+var accountNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
-// ServerEntry stores one named or single server connection endpoint and Bearer key.
+// ServerEntry stores the single configured server URL and Bearer access key.
 type ServerEntry struct {
 	URL string `json:"url"`
 	Key string `json:"key"`
 }
 
-// MaskedServerEntry is safe for display in human text or JSON output without exposing plaintext secrets.
+// AccountSession stores one locally logged-in account session (never stores plaintext passwords).
+type AccountSession struct {
+	AccountID string `json:"accountId"`
+	Username  string `json:"username"`
+	Role      string `json:"role"`
+	Token     string `json:"token"`
+}
+
+// MaskedAccountSession is safe for human text and JSON display without leaking session tokens.
+type MaskedAccountSession struct {
+	AccountID   string `json:"accountId"`
+	Username    string `json:"username"`
+	Role        string `json:"role"`
+	TokenMasked string `json:"tokenMasked"`
+}
+
+// MaskedServerEntry is safe for display without exposing plaintext server keys.
 type MaskedServerEntry struct {
-	Name          string `json:"name,omitempty"`
 	URL           string `json:"url"`
 	KeyMasked     string `json:"keyMasked"`
 	KeyConfigured bool   `json:"keyConfigured"`
 }
 
-// Config is the portable thin-CLI connection configuration stored in client.json.
+// Config is the portable thin-CLI config storing single-server target + multi-account local roster.
 type Config struct {
-	SchemaVersion int                    `json:"schemaVersion"`
-	Version       int64                  `json:"version"`
-	Single        *ServerEntry           `json:"single,omitempty"`
-	Servers       map[string]ServerEntry `json:"servers,omitempty"`
+	SchemaVersion int                       `json:"schemaVersion"`
+	Version       int64                     `json:"version"`
+	Single        *ServerEntry              `json:"single,omitempty"`
+	Accounts      map[string]AccountSession `json:"accounts,omitempty"`
 }
 
 // TargetInput explicitly distinguishes unset flags from explicitly empty flag values.
 type TargetInput struct {
-	ServerSet  bool
-	ServerName string
-	URLSet     bool
-	URL        string
-	KeySet     bool
-	Key        string
+	URLSet bool
+	URL    string
+	KeySet bool
+	Key    string
 }
 
 // ResolvedTarget holds the concrete server URL and Bearer key selected for one CLI invocation.
 type ResolvedTarget struct {
-	Name   string
 	URL    string
 	Key    string
 	Source string
@@ -61,27 +73,36 @@ type ResolvedTarget struct {
 
 // Store manages atomic, locked read/write access to portable thin-CLI config.
 type Store struct {
-	dir datadir.Resolved
+	dir        datadir.Resolved
+	configFile string
+	binName    string
 }
 
 func NewStore(dir datadir.Resolved) *Store {
-	return &Store{dir: dir}
+	cfgFile := dir.ConfigFile
+	if cfgFile == "" {
+		cfgFile = identity.UserCLIConfigFile
+	}
+	binName := identity.UserCLIBinName
+	if cfgFile == identity.AdminCLIConfigFile {
+		binName = identity.AdminCLIBinName
+	}
+	return &Store{dir: dir, configFile: cfgFile, binName: binName}
 }
 
 func (s *Store) Path() string {
-	return filepath.Join(s.dir.Path, identity.CLIConfigFile)
+	return filepath.Join(s.dir.Path, s.configFile)
 }
 
 func defaultConfig() Config {
 	return Config{
 		SchemaVersion: supportedSchemaVersion,
 		Version:       0,
-		Servers:       map[string]ServerEntry{},
+		Accounts:      map[string]AccountSession{},
 	}
 }
 
-// Load reads client.json; returns empty default config if not created yet.
-// Strictly validates schemaVersion and non-negative version.
+// Load reads the CLI config JSON; returns empty default config if absent.
 func (s *Store) Load() (Config, error) {
 	raw, err := os.ReadFile(s.Path())
 	if err != nil {
@@ -100,44 +121,13 @@ func (s *Store) Load() (Config, error) {
 	if cfg.Version < 0 {
 		return Config{}, exitcode.ConfigErr("CONFIG_CORRUPTED", "客户端配置版本号非法（不得为负数）", nil)
 	}
-	if cfg.Servers == nil {
-		cfg.Servers = map[string]ServerEntry{}
+	if cfg.Accounts == nil {
+		cfg.Accounts = map[string]AccountSession{}
 	}
 	return cfg, nil
 }
 
-// UpsertServer adds or updates one named server in multi-server config with optimistic locking and dry-run.
-func (s *Store) UpsertServer(name, rawURL, rawKey string, expectedVersion *int64, dryRun bool) (Config, error) {
-	cleanName, err := validateServerName(name)
-	if err != nil {
-		return Config{}, err
-	}
-	entry, err := normalizeEntry(rawURL, rawKey)
-	if err != nil {
-		return Config{}, err
-	}
-	return s.mutate(expectedVersion, dryRun, func(cfg *Config) error {
-		cfg.Servers[cleanName] = entry
-		return nil
-	})
-}
-
-// RemoveServer removes one named server entry with optimistic locking and dry-run.
-func (s *Store) RemoveServer(name string, expectedVersion *int64, dryRun bool) (Config, error) {
-	cleanName, err := validateServerName(name)
-	if err != nil {
-		return Config{}, err
-	}
-	return s.mutate(expectedVersion, dryRun, func(cfg *Config) error {
-		if _, ok := cfg.Servers[cleanName]; !ok {
-			return exitcode.NotFoundErr("SERVER_NOT_FOUND", fmt.Sprintf("未找到名为 %q 的服务端配置", cleanName))
-		}
-		delete(cfg.Servers, cleanName)
-		return nil
-	})
-}
-
-// SetSingle configures the sole target server for single-server CLI mode.
+// SetSingle configures the sole server target (URL + access key) with optimistic locking and dry-run.
 func (s *Store) SetSingle(rawURL, rawKey string, expectedVersion *int64, dryRun bool) (Config, error) {
 	entry, err := normalizeEntry(rawURL, rawKey)
 	if err != nil {
@@ -149,8 +139,52 @@ func (s *Store) SetSingle(rawURL, rawKey string, expectedVersion *int64, dryRun 
 	})
 }
 
+// ClearSingle clears the stored server connection entry.
+func (s *Store) ClearSingle(expectedVersion *int64, dryRun bool) (Config, error) {
+	return s.mutate(expectedVersion, dryRun, func(cfg *Config) error {
+		cfg.Single = nil
+		return nil
+	})
+}
+
+// UpsertAccount stores or updates one named account session in the local multi-account roster.
+func (s *Store) UpsertAccount(username, accountID, token, role string) (Config, error) {
+	cleanUser, err := validateAccountName(username)
+	if err != nil {
+		return Config{}, err
+	}
+	key := strings.ToLower(cleanUser)
+	if strings.TrimSpace(token) == "" {
+		return Config{}, exitcode.InvalidArg("账号会话令牌不能为空")
+	}
+	return s.mutate(nil, false, func(cfg *Config) error {
+		cfg.Accounts[key] = AccountSession{
+			AccountID: strings.TrimSpace(accountID),
+			Username:  cleanUser,
+			Role:      strings.TrimSpace(role),
+			Token:     strings.TrimSpace(token),
+		}
+		return nil
+	})
+}
+
+// RemoveAccount removes one saved account session from the local roster.
+func (s *Store) RemoveAccount(username string) (Config, error) {
+	cleanUser, err := validateAccountName(username)
+	if err != nil {
+		return Config{}, err
+	}
+	key := strings.ToLower(cleanUser)
+	return s.mutate(nil, false, func(cfg *Config) error {
+		if _, ok := cfg.Accounts[key]; !ok {
+			return exitcode.NotFoundErr("ACCOUNT_SESSION_NOT_FOUND", fmt.Sprintf("本地未找到已保存账号 %q", cleanUser))
+		}
+		delete(cfg.Accounts, key)
+		return nil
+	})
+}
+
 func (s *Store) mutate(expectedVersion *int64, dryRun bool, fn func(*Config) error) (Config, error) {
-	// Dry-run is strictly read-only: never creates data directory or lock file on disk.
 	if dryRun {
 		cfg, err := s.Load()
 		if err != nil {
@@ -191,49 +225,18 @@ func (s *Store) mutate(expectedVersion *int64, dryRun bool, fn func(*Config) err
 			return exitcode.InternalErr("序列化客户端配置失败", merr)
 		}
 		encoded = append(encoded, '\n')
-		return s.dir.AtomicWrite(identity.CLIConfigFile, encoded, 0o600)
+		return s.dir.AtomicWrite(s.configFile, encoded, 0o600)
 	})
 	return result, err
 }
 
-// ResolveTarget selects the connection target strictly honoring Single vs Multi-Server rules.
-// Fails fast on explicitly empty flags or conflicting --server + --url/--key combinations.
-func (c Config) ResolveTarget(mode identity.ServerSelectionMode, in TargetInput) (ResolvedTarget, error) {
-	if in.ServerSet && strings.TrimSpace(in.ServerName) == "" {
-		return ResolvedTarget{}, exitcode.InvalidArg("显式指定的 --server 不能为空")
-	}
+// ResolveTarget resolves the sole single-server connection target (with optional --url/--key override).
+func (c Config) ResolveTarget(binName string, in TargetInput) (ResolvedTarget, error) {
 	if in.URLSet && strings.TrimSpace(in.URL) == "" {
 		return ResolvedTarget{}, exitcode.InvalidArg("显式指定的 --url 不能为空")
 	}
 	if in.KeySet && strings.TrimSpace(in.Key) == "" {
 		return ResolvedTarget{}, exitcode.InvalidArg("显式指定的 --key/--key-file 不能为空")
-	}
-
-	if in.ServerSet && (in.URLSet || in.KeySet) {
-		return ResolvedTarget{}, exitcode.InvalidArg("--server 与 --url/--key 互斥（防止将已存目标密钥发往其他地址）；临时直连请仅成对提供 --url 与 --key/--key-file")
-	}
-	if !in.ServerSet && (in.URLSet || in.KeySet) {
-		if in.URLSet && in.KeySet {
-			entry, err := normalizeEntry(in.URL, in.Key)
-			if err != nil {
-				return ResolvedTarget{}, err
-			}
-			return ResolvedTarget{URL: entry.URL, Key: entry.Key, Source: "flag-override"}, nil
-		}
-		if mode == identity.ModeMultiServer {
-			return ResolvedTarget{}, exitcode.InvalidArg("多服务端模式下临时直连必须同时提供 --url 与 --key（或 --key-file）")
-		}
-	}
-
-	if mode == identity.ModeSingleServer {
-		return c.resolveSingleTarget(in)
-	}
-	return c.resolveMultiTarget(in)
-}
-
-func (c Config) resolveSingleTarget(in TargetInput) (ResolvedTarget, error) {
-	if in.ServerSet {
-		return ResolvedTarget{}, exitcode.InvalidArg("单服务端模式不支持 --server 命名目标；请直接调用或使用 --url/--key 临时覆盖")
 	}
 	var base ServerEntry
 	if c.Single != nil {
@@ -250,7 +253,7 @@ func (c Config) resolveSingleTarget(in TargetInput) (ResolvedTarget, error) {
 	if finalURL == "" || finalKey == "" {
 		return ResolvedTarget{}, exitcode.ConfigErr(
 			"SERVER_NOT_CONFIGURED",
-			fmt.Sprintf("尚未配置服务端连接信息；请先运行 %s config set --url <地址> --key <密钥>", identity.CLIBinName),
+			fmt.Sprintf("尚未配置服务端连接信息；请先运行 %s config set --url <地址> --key-file -", binName),
 			nil,
 		)
 	}
@@ -258,53 +261,69 @@ func (c Config) resolveSingleTarget(in TargetInput) (ResolvedTarget, error) {
 	if err != nil {
 		return ResolvedTarget{}, err
 	}
-	return ResolvedTarget{URL: entry.URL, Key: entry.Key, Source: "single"}, nil
+	src := "single"
+	if in.URLSet || in.KeySet {
+		src = "flag-override"
+	}
+	return ResolvedTarget{URL: entry.URL, Key: entry.Key, Source: src}, nil
 }
 
-func (c Config) resolveMultiTarget(in TargetInput) (ResolvedTarget, error) {
-	if !in.ServerSet {
-		return ResolvedTarget{}, exitcode.New(
+// ResolveAccount explicitly resolves a named account session (strictly forbids implicit default account).
+func (c Config) ResolveAccount(binName string, accountSet bool, accountName string) (AccountSession, error) {
+	if !accountSet || strings.TrimSpace(accountName) == "" {
+		return AccountSession{}, exitcode.New(
 			exitcode.InvalidArgument,
-			"TARGET_REQUIRED",
-			fmt.Sprintf("多服务端模式严禁隐式默认目标：请显式指定 --server <名称>（或同时提供 --url 与 --key）；查看已配置目标：%s server list", identity.CLIBinName),
+			"ACCOUNT_REQUIRED",
+			fmt.Sprintf("严禁隐式默认账号：必须显式指定 --account <账号名>；查看本地已保存账号：%s", binName),
 		)
 	}
-	name, err := validateServerName(in.ServerName)
+	cleanUser, err := validateAccountName(accountName)
 	if err != nil {
-		return ResolvedTarget{}, err
+		return AccountSession{}, err
 	}
-	entry, ok := c.Servers[name]
+	sess, ok := c.Accounts[strings.ToLower(cleanUser)]
 	if !ok {
-		return ResolvedTarget{}, exitcode.NotFoundErr("SERVER_NOT_FOUND", fmt.Sprintf("未找到服务端目标 %q；可用目标见 %s server list", name, identity.CLIBinName))
+		return AccountSession{}, exitcode.NotFoundErr(
+			"ACCOUNT_SESSION_NOT_FOUND",
+			fmt.Sprintf("本地未找到已保存账号 %q；请先注册或登录", cleanUser),
+		)
 	}
-	norm, err := normalizeEntry(entry.URL, entry.Key)
-	if err != nil {
-		return ResolvedTarget{}, err
-	}
-	return ResolvedTarget{Name: name, URL: norm.URL, Key: norm.Key, Source: "named"}, nil
+	return sess, nil
 }
 
-// MaskedServers returns a sorted list of named servers with all keys masked for safe display.
-func (c Config) MaskedServers() []MaskedServerEntry {
-	names := make([]string, 0, len(c.Servers))
-	for name := range c.Servers {
-		names = append(names, name)
+// MaskedSingle returns the masked single server entry (nil if unset).
+func (c Config) MaskedSingle() *MaskedServerEntry {
+	if c.Single == nil {
+		return nil
 	}
-	sort.Strings(names)
-	out := make([]MaskedServerEntry, 0, len(names))
-	for _, name := range names {
-		e := c.Servers[name]
-		out = append(out, MaskedServerEntry{
-			Name:          name,
-			URL:           e.URL,
-			KeyMasked:     MaskKey(e.Key),
-			KeyConfigured: strings.TrimSpace(e.Key) != "",
+	return &MaskedServerEntry{
+		URL:           c.Single.URL,
+		KeyMasked:     MaskKey(c.Single.Key),
+		KeyConfigured: strings.TrimSpace(c.Single.Key) != "",
+	}
+}
+
+// MaskedAccounts returns a deterministically sorted slice of locally saved accounts with masked tokens.
+func (c Config) MaskedAccounts() []MaskedAccountSession {
+	keys := make([]string, 0, len(c.Accounts))
+	for k := range c.Accounts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]MaskedAccountSession, 0, len(keys))
+	for _, k := range keys {
+		a := c.Accounts[k]
+		out = append(out, MaskedAccountSession{
+			AccountID:   a.AccountID,
+			Username:    a.Username,
+			Role:        a.Role,
+			TokenMasked: MaskKey(a.Token),
 		})
 	}
 	return out
 }
 
-// MaskKey hides secret material while preserving a tiny suffix hint for operator verification.
+// MaskKey hides secret material while preserving a small suffix hint.
 func MaskKey(key string) string {
 	trimmed := strings.TrimSpace(key)
 	if trimmed == "" {
@@ -316,9 +335,9 @@ func MaskKey(key string) string {
 	return "****" + trimmed[len(trimmed)-4:]
 }
 
-func validateServerName(raw string) (string, error) {
-	if raw != strings.TrimSpace(raw) || !serverNameRe.MatchString(raw) {
-		return "", exitcode.InvalidArg(fmt.Sprintf("服务端名称 %q 非法：不得含首尾空白，仅允许小写字母、数字、点、短横线与下划线（如 local、prod-1）", raw))
+func validateAccountName(raw string) (string, error) {
+	if raw != strings.TrimSpace(raw) || !accountNameRe.MatchString(raw) {
+		return "", exitcode.InvalidArg(fmt.Sprintf("账号名 %q 非法：不得含首尾空白，仅允许字母、数字、点、短横线与下划线（1..64 位）", raw))
 	}
 	return raw, nil
 }

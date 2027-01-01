@@ -11,7 +11,7 @@ import (
 	"time"
 	"unsafe"
 
-	"eucli-cli-server-base/internal/exitcode"
+	"eucli-link/internal/exitcode"
 )
 
 const (

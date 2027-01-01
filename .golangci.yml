@@ -39,18 +39,18 @@ linters:
           files:
             - "$all"
           deny:
-            - pkg: "eucli-cli-server-base-devtools"
+            - pkg: "eucli-link-devtools"
               desc: "产品源码禁止导入 .dev-tools 开发治理模块"
-        isolate-thin-cli-from-server:
+        isolate-thin-clis-from-server:
           list-mode: lax
           files:
             - "$all"
-            - "!**/cmd/eucli-serviced/**"
+            - "!**/cmd/eucli-link/**"
             - "!**/internal/server/**"
             - "!**/tests/**"
           deny:
-            - pkg: "eucli-cli-server-base/internal/server"
-              desc: "除常驻服务端入口与服务端内部包外，全仓共享包与薄 CLI 严禁导入 internal/server，确保双二进制物理拆离"
+            - pkg: "eucli-link/internal/server"
+              desc: "除常驻服务端入口与服务端内部包外，全仓共享包与双薄壳 CLI（elink / elink-adm）严禁导入 internal/server，确保三二进制物理拆离"
     forbidigo:
       forbid:
         - pattern: '^time\.Sleep$'

@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
 )
 
 const (
@@ -20,26 +20,38 @@ const (
 	renameRetryBackoff = 15 * time.Millisecond
 )
 
-// Spec defines the portable storage identity for either the thin CLI or the daemon server.
+// Spec defines the portable storage identity for the server, user CLI, or admin CLI.
 type Spec struct {
-	Subfolder string
-	EnvVar    string
-	LockFile  string
+	Subfolder  string
+	EnvVar     string
+	LockFile   string
+	ConfigFile string
 }
 
-func CLISpec() Spec {
+func UserCLISpec() Spec {
 	return Spec{
-		Subfolder: identity.CLIDataDirSubdir,
-		EnvVar:    identity.CLIDataDirEnvVar,
-		LockFile:  identity.CLILockFileName,
+		Subfolder:  identity.UserCLIDataDirSubdir,
+		EnvVar:     identity.UserCLIDataDirEnvVar,
+		LockFile:   identity.UserCLILockFileName,
+		ConfigFile: identity.UserCLIConfigFile,
+	}
+}
+
+func AdminCLISpec() Spec {
+	return Spec{
+		Subfolder:  identity.AdminCLIDataDirSubdir,
+		EnvVar:     identity.AdminCLIDataDirEnvVar,
+		LockFile:   identity.AdminCLILockFileName,
+		ConfigFile: identity.AdminCLIConfigFile,
 	}
 }
 
 func ServerSpec() Spec {
 	return Spec{
-		Subfolder: identity.ServerDataDirSubdir,
-		EnvVar:    identity.ServerDataDirEnvVar,
-		LockFile:  identity.ServerLockFileName,
+		Subfolder:  identity.ServerDataDirSubdir,
+		EnvVar:     identity.ServerDataDirEnvVar,
+		LockFile:   identity.ServerLockFileName,
+		ConfigFile: identity.ServerConfigFile,
 	}
 }
 
@@ -49,6 +61,7 @@ type Resolved struct {
 	Source     string `json:"source"`
 	IsOverride bool   `json:"isOverride"`
 	LockFile   string `json:"-"`
+	ConfigFile string `json:"-"`
 }
 
 // Resolve selects the active data directory strictly by precedence:
@@ -61,7 +74,13 @@ func Resolve(spec Spec, flagProvided bool, flagValue string) (Resolved, error) {
 		if err != nil {
 			return Resolved{}, err
 		}
-		return Resolved{Path: cleaned, Source: SourceFlag, IsOverride: true, LockFile: spec.LockFile}, nil
+		return Resolved{
+			Path:       cleaned,
+			Source:     SourceFlag,
+			IsOverride: true,
+			LockFile:   spec.LockFile,
+			ConfigFile: spec.ConfigFile,
+		}, nil
 	}
 	if spec.EnvVar != "" {
 		if envVal, ok := os.LookupEnv(spec.EnvVar); ok {
@@ -69,7 +88,13 @@ func Resolve(spec Spec, flagProvided bool, flagValue string) (Resolved, error) {
 			if err != nil {
 				return Resolved{}, err
 			}
-			return Resolved{Path: cleaned, Source: SourceEnv, IsOverride: true, LockFile: spec.LockFile}, nil
+			return Resolved{
+				Path:       cleaned,
+				Source:     SourceEnv,
+				IsOverride: true,
+				LockFile:   spec.LockFile,
+				ConfigFile: spec.ConfigFile,
+			}, nil
 		}
 	}
 	exePath, err := os.Executable()
@@ -83,7 +108,13 @@ func Resolve(spec Spec, flagProvided bool, flagValue string) (Resolved, error) {
 	if err := validateNotFile(portableDir, "默认便携数据目录"); err != nil {
 		return Resolved{}, err
 	}
-	return Resolved{Path: portableDir, Source: SourcePortable, IsOverride: false, LockFile: spec.LockFile}, nil
+	return Resolved{
+		Path:       portableDir,
+		Source:     SourcePortable,
+		IsOverride: false,
+		LockFile:   spec.LockFile,
+		ConfigFile: spec.ConfigFile,
+	}, nil
 }
 
 func normalizeExplicit(raw, origin string) (string, error) {

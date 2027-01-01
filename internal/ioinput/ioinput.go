@@ -6,7 +6,7 @@ import (
 	"os"
 	"strings"
 
-	"eucli-cli-server-base/internal/exitcode"
+	"eucli-link/internal/exitcode"
 )
 
 const (

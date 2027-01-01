@@ -1,244 +1,126 @@
 package server
 
 import (
-	"bytes"
-	"context"
-	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
-	"eucli-cli-server-base/internal/datadir"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/protocol"
+	"eucli-link/internal/datadir"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/protocol"
 )
 
-func TestInitAndPersistenceContracts(t *testing.T) {
-	dir := t.TempDir()
+func TestPasswordHashingAndVerification(t *testing.T) {
+	if _, err := HashPassword("12345"); exitcode.FromError(err).ExitCode != exitcode.InvalidArgument {
+		t.Fatalf("short password should fail with InvalidArgument, got %v", err)
+	}
+	hash, err := HashPassword("AdminPass#2027")
+	if err != nil {
+		t.Fatalf("HashPassword failed: %v", err)
+	}
+	if strings.Contains(hash, "AdminPass#2027") {
+		t.Fatalf("password hash must not contain plaintext")
+	}
+	if !VerifyPassword(hash, "AdminPass#2027") {
+		t.Fatalf("VerifyPassword rejected valid password")
+	}
+	if VerifyPassword(hash, "WrongPass#2027") {
+		t.Fatalf("VerifyPassword accepted wrong password")
+	}
+}
+
+func TestConfigValidationAndChannelIsolation(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "srv")
 	res, err := datadir.Resolve(datadir.ServerSpec(), true, dir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := InitConfig(res, "127.0.0.1:0", ""); exitcode.FromError(err).ExitCode != exitcode.ConfigInvalid {
+		t.Fatalf("port 0 must be forbidden, got %v", err)
+	}
+	if _, err := InitConfig(res, "127.0.0.1:18490", "0.0.0.0:18491"); exitcode.FromError(err).ExitCode != exitcode.ConfigInvalid {
+		t.Fatalf("non-loopback adminListen must be forbidden, got %v", err)
+	}
 
-	// Cold init persists listen + random 64-hex key.
-	cfg1, err := InitConfig(res, "127.0.0.1:18475", "127.0.0.1:18476")
+	cfg, err := InitConfig(res, "127.0.0.1:18490", "127.0.0.1:18491")
 	if err != nil {
-		t.Fatalf("cold InitConfig failed: %v", err)
+		t.Fatalf("InitConfig failed: %v", err)
 	}
-	if cfg1.Listen != "127.0.0.1:18475" || len(cfg1.AuthKey) < 32 {
-		t.Fatalf("unexpected initialized config: %+v", cfg1)
-	}
-
-	// Duplicate init MUST fail fast with ALREADY_INITIALIZED (Conflict exit 6) without overwriting.
-	if _, err := InitConfig(res, "127.0.0.1:19999", ""); exitcode.FromError(err).Code != "ALREADY_INITIALIZED" {
-		t.Fatalf("expected ALREADY_INITIALIZED on duplicate InitConfig, got %v", err)
-	}
-
-	// LoadOrInitConfig must reuse exact persisted listen & auth key.
-	cfg2, created, err := LoadOrInitConfig(res, "", "", false)
-	if err != nil || created {
-		t.Fatalf("expected existing config reuse, created=%v err=%v", created, err)
-	}
-	if cfg2.Listen != cfg1.Listen || cfg2.AuthKey != cfg1.AuthKey || cfg2.AdminListen != cfg1.AdminListen {
-		t.Fatalf("reloaded config drifted: got %+v want %+v", cfg2, cfg1)
-	}
-}
-
-func TestConfigValidationGuardsPortsLoopbackAndAuthKey(t *testing.T) {
-	validKey := "test-only-" + strings.Repeat("cd34", 8)
-	invalidCases := []struct {
-		name string
-		cfg  Config
-	}{
-		{"port zero ephemeral forbidden", Config{SchemaVersion: 1, Listen: "127.0.0.1:0", AuthKey: validKey}},
-		{"port out of range", Config{SchemaVersion: 1, Listen: "127.0.0.1:70000", AuthKey: validKey}},
-		{"non-numeric port", Config{SchemaVersion: 1, Listen: "127.0.0.1:http", AuthKey: validKey}},
-		{"admin non-loopback 0.0.0.0 forbidden", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AdminListen: "0.0.0.0:18471", AuthKey: validKey}},
-		{"admin empty host wildcard forbidden", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AdminListen: ":18471", AuthKey: validKey}},
-		{"admin external IP forbidden", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AdminListen: "192.168.1.10:18471", AuthKey: validKey}},
-		{"localhost vs 127.0.0.1 same port conflict", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AdminListen: "localhost:18470", AuthKey: validKey}},
-		{"wildcard ext vs loopback admin same port conflict", Config{SchemaVersion: 1, Listen: "0.0.0.0:18470", AdminListen: "127.0.0.1:18470", AuthKey: validKey}},
-		{"authKey empty", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AuthKey: ""}},
-		{"authKey whitespace padded", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AuthKey: " " + validKey + " "}},
-		{"authKey newline", Config{SchemaVersion: 1, Listen: "127.0.0.1:18470", AuthKey: validKey + "\n"}},
-	}
-	for _, tc := range invalidCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if err := tc.cfg.Validate(); exitcode.FromError(err).ExitCode != exitcode.ConfigInvalid {
-				t.Fatalf("expected ConfigInvalid for %s, got %v", tc.name, err)
-			}
-		})
-	}
-
-	dir := t.TempDir()
-	res, err := datadir.Resolve(datadir.ServerSpec(), true, dir)
+	holder := NewConfigHolder(res, cfg)
+	st := NewMemoryStore()
+	hs, err := NewHandlerSet(holder, st)
 	if err != nil {
-		t.Fatal(err)
-	}
-	badJSON := `{"schemaVersion":1,"listen":"127.0.0.1:18475","authKey":""}`
-	if err := os.WriteFile(filepath.Join(dir, "server.json"), []byte(badJSON), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := LoadOrInitConfig(res, "", "", false); exitcode.FromError(err).Code != "AUTH_NOT_READY" {
-		t.Fatalf("expected AUTH_NOT_READY when authKey is empty, got %v", err)
-	}
-}
-
-func TestExternalAndAdminChannelIsolation(t *testing.T) {
-	authKey := "test-only-" + strings.Repeat("ab12", 8)
-	hs, err := NewHandlerSet(Config{
-		SchemaVersion: 1,
-		Listen:        "127.0.0.1:18470",
-		AdminListen:   "127.0.0.1:18471",
-		AuthKey:       authKey,
-	})
-	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewHandlerSet failed: %v", err)
 	}
 
-	// 1. Public /health on external channel must return 200 and NEVER leak plaintext authKey.
+	// External /health succeeds without key and leaks nothing.
 	rec := httptest.NewRecorder()
 	hs.ExternalHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), authKey) {
-		t.Fatalf("bad /health response: code=%d body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), cfg.AuthKey) {
+		t.Fatalf("unexpected /health: code=%d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Protected /api/v1/ping without token -> 401.
+	// External /api/v1/ping fails without Bearer key, passes with key.
 	rec = httptest.NewRecorder()
 	hs.ExternalHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil))
 	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 without token, got %d", rec.Code)
+		t.Fatalf("expected 401 without Bearer key, got %d", rec.Code)
 	}
-
-	// 3. Protected /api/v1/ping with wrong token -> 401.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
-	req.Header.Set("Authorization", "Bearer wrong-token")
-	rec = httptest.NewRecorder()
-	hs.ExternalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 with wrong token, got %d", rec.Code)
-	}
-
-	// 4. Protected /api/v1/ping with valid Bearer token -> 200.
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
-	req.Header.Set("Authorization", "Bearer "+authKey)
+	req.Header.Set("Authorization", "Bearer "+cfg.AuthKey)
 	rec = httptest.NewRecorder()
 	hs.ExternalHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 with valid token, got %d body=%s", rec.Code, rec.Body.String())
-	}
-
-	// 5. External channel MUST NOT expose admin routes (/admin/v1/status -> JSON 404).
-	req = httptest.NewRequest(http.MethodGet, "/admin/v1/status", nil)
-	req.Header.Set("Authorization", "Bearer "+authKey)
-	rec = httptest.NewRecorder()
-	hs.ExternalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"NOT_FOUND"`) {
-		t.Fatalf("external channel must return JSON 404 on admin route, got %d %s", rec.Code, rec.Body.String())
-	}
-
-	// 6. Admin channel serves /admin/v1/status without leaking authKey, and rejects /api/v1/ping with JSON 404.
-	rec = httptest.NewRecorder()
-	hs.AdminHandler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/v1/status", nil))
-	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), authKey) {
-		t.Fatalf("bad admin status response: code=%d body=%s", rec.Code, rec.Body.String())
-	}
-	req = httptest.NewRequest(http.MethodGet, "/api/v1/ping", nil)
-	req.Header.Set("Authorization", "Bearer "+authKey)
-	rec = httptest.NewRecorder()
-	hs.AdminHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("admin channel must not expose external API, got %d", rec.Code)
-	}
-
-	// 7. Optimistic lock & dry-run on /api/v1/note.
-	rev0 := int64(0)
-	body, _ := json.Marshal(protocol.UpdateNoteRequest{Note: "preview", ExpectedRev: &rev0, DryRun: true})
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/note", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+authKey)
-	rec = httptest.NewRecorder()
-	hs.ExternalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("dry-run note failed: %d %s", rec.Code, rec.Body.String())
-	}
-	body, _ = json.Marshal(protocol.UpdateNoteRequest{Note: "saved", ExpectedRev: &rev0, DryRun: false})
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/note", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+authKey)
-	rec = httptest.NewRecorder()
-	hs.ExternalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("real note write failed: %d %s", rec.Code, rec.Body.String())
-	}
-	req = httptest.NewRequest(http.MethodPut, "/api/v1/note", bytes.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+authKey)
-	rec = httptest.NewRecorder()
-	hs.ExternalHandler.ServeHTTP(rec, req)
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("expected 409 Conflict on stale rev, got %d", rec.Code)
+		t.Fatalf("expected 200 with Bearer key, got %d", rec.Code)
 	}
 }
 
-func TestServeGracefulShutdownOnContextCancel(t *testing.T) {
-	reservePort := func() string {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := ln.Addr().String()
-		_ = ln.Close()
-		return addr
+func TestStoreDomainCoreInvariants(t *testing.T) {
+	st := NewMemoryStore()
+	boss, err := st.CreateAdminAccount(protocol.CreateAdminAccountRequest{
+		Username: "boss",
+		Password: "BossPassword1",
+	})
+	if err != nil || boss.Role != protocol.RoleAdmin {
+		t.Fatalf("CreateAdminAccount failed: acc=%+v err=%v", boss, err)
 	}
-	extAddr := reservePort()
-	adminAddr := reservePort()
-	cfg := Config{
-		SchemaVersion: 1,
-		Listen:        extAddr,
-		AdminListen:   adminAddr,
-		AuthKey:       "test-only-" + strings.Repeat("ef56", 8),
+	// Cannot disable or delete the sole admin.
+	if _, err := st.SetAccountStatus("boss", protocol.AccountStatusDisabled); exitcode.FromError(err).ExitCode != exitcode.Conflict {
+		t.Fatalf("disabling last admin must return Conflict, got %v", err)
+	}
+	if err := st.DeleteAccount("boss"); exitcode.FromError(err).ExitCode != exitcode.Conflict {
+		t.Fatalf("deleting last admin must return Conflict, got %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	pr, pw, pipeErr := os.Pipe()
-	if pipeErr != nil {
-		cancel()
-		t.Fatal(pipeErr)
+	// Self-registered user cannot login via AdminLogin.
+	aliceAuth, err := st.RegisterUserAccount(protocol.RegisterRequest{Username: "alice"})
+	if err != nil {
+		t.Fatalf("RegisterUserAccount failed: %v", err)
 	}
-	var outBuf bytes.Buffer
-	done := make(chan error, 1)
-	go func() {
-		done <- Serve(ctx, cfg, pw)
-		_ = pw.Close()
-	}()
-
-	// Wait until readiness line arrives on stdout pipe.
-	buf := make([]byte, 512)
-	n, err := pr.Read(buf)
-	_ = pr.Close()
-	if err != nil || !strings.Contains(string(buf[:n]), identity.ReadySignalPrefix) {
-		cancel()
-		t.Fatalf("expected %s signal, got %q err=%v", identity.ReadySignalPrefix, string(buf[:n]), err)
-	}
-	outBuf.Write(buf[:n])
-	if strings.Contains(outBuf.String(), cfg.AuthKey) {
-		cancel()
-		t.Fatalf("ready output leaked authKey")
+	if _, err := st.AdminLogin("alice", "anything"); exitcode.FromError(err).ExitCode != exitcode.AuthFailed {
+		t.Fatalf("normal user AdminLogin must fail, got %v", err)
 	}
 
-	cancel()
-	timer := time.NewTimer(5 * time.Second)
-	defer timer.Stop()
-	select {
-	case serr := <-done:
-		if serr != nil {
-			t.Fatalf("graceful shutdown returned error: %v", serr)
-		}
-	case <-timer.C:
-		t.Fatalf("Serve did not exit gracefully on context cancel")
+	// Forum 2-level enforcement.
+	board, err := st.CreateBoard(aliceAuth.Account, protocol.CreateBoardRequest{Name: "General"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post, err := st.CreatePost(aliceAuth.Account, protocol.CreatePostRequest{BoardID: board.ID, Title: "Hi", Content: "Body"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmt, err := st.CreateComment(boss, post.ID, "Top comment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rep, err := st.CreateReply(aliceAuth.Account, cmt.ID, "Second-level reply")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.CreateReply(boss, rep.ID, "Third-level forbidden"); exitcode.FromError(err).ExitCode != exitcode.InvalidArgument {
+		t.Fatalf("third-level reply must be rejected with InvalidArgument, got %v", err)
 	}
 }

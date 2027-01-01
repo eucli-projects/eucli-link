@@ -10,7 +10,7 @@ import (
 	"syscall"
 	"time"
 
-	"eucli-cli-server-base/internal/exitcode"
+	"eucli-link/internal/exitcode"
 )
 
 const (

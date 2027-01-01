@@ -12,17 +12,19 @@ import (
 	"strings"
 	"syscall"
 
-	"eucli-cli-server-base/internal/datadir"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/server"
+	"eucli-link/internal/datadir"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
+	"eucli-link/internal/ioinput"
+	"eucli-link/internal/protocol"
+	"eucli-link/internal/server"
 )
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) > 0 {
 		switch args[0] {
 		case "-v", "--version", "version":
@@ -33,6 +35,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return exitcode.OK
 		case "init":
 			return runInit(args[1:], stdout, stderr)
+		case "init-admin":
+			return runInitAdmin(args[1:], stdin, stdout, stderr)
 		}
 	}
 	return runServe(args, stdout, stderr)
@@ -115,6 +119,72 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return exitcode.OK
 }
 
+func runInitAdmin(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	asJSONHint := hasJSONFlag(args)
+	fs := flag.NewFlagSet(identity.ServerBinName+" init-admin", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var dataDir, username, password, passwordFile, displayName, bio string
+	var asJSON bool
+	fs.StringVar(&dataDir, "data-dir", "", "覆写便携数据目录")
+	fs.StringVar(&username, "username", "", "管理员账号名")
+	fs.StringVar(&password, "password", "", "管理员密码（推荐使用 --password-file -）")
+	fs.StringVar(&passwordFile, "password-file", "", "从文件或 stdin(-) 读取管理员密码")
+	fs.StringVar(&displayName, "display-name", "", "管理员展示昵称")
+	fs.StringVar(&bio, "bio", "", "管理员简介")
+	fs.BoolVar(&asJSON, "json", false, "以 JSON 输出结果")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printInitAdminUsage(stdout)
+			return exitcode.OK
+		}
+		return emitErr(stderr, stdout, asJSONHint, exitcode.InvalidArg(err.Error()))
+	}
+	if fs.NArg() > 0 {
+		return emitErr(stderr, stdout, asJSON, exitcode.InvalidArg("init-admin 不接受多余位置参数"))
+	}
+
+	sess := ioinput.NewSession(stdin)
+	passVal, ok, err := sess.ReadTextOption(flagWasSet(fs, "password"), password, flagWasSet(fs, "password-file"), passwordFile, "password")
+	if err != nil {
+		return emitErr(stderr, stdout, asJSON, err)
+	}
+	if !ok {
+		return emitErr(stderr, stdout, asJSON, exitcode.InvalidArg("必须提供 --password 或 --password-file"))
+	}
+
+	resolved, err := datadir.Resolve(datadir.ServerSpec(), flagWasSet(fs, "data-dir"), dataDir)
+	if err != nil {
+		return emitErr(stderr, stdout, asJSON, err)
+	}
+	unlock, err := resolved.AcquireInstanceLock()
+	if err != nil {
+		return emitErr(stderr, stdout, asJSON, err)
+	}
+	defer func() { _ = unlock() }()
+
+	st, err := server.OpenStore(resolved)
+	if err != nil {
+		return emitErr(stderr, stdout, asJSON, err)
+	}
+	acc, err := st.CreateAdminAccount(protocol.CreateAdminAccountRequest{
+		Username:    username,
+		Password:    passVal,
+		DisplayName: displayName,
+		Bio:         bio,
+	})
+	if err != nil {
+		return emitErr(stderr, stdout, asJSON, err)
+	}
+	if asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{"ok": true, "account": acc})
+	} else {
+		_, _ = fmt.Fprintf(stdout, "已在本机初始化管理员账号：%s (%s, id=%s)\n", acc.Username, acc.DisplayName, acc.ID)
+	}
+	return exitcode.OK
+}
+
 func runServe(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet(identity.ServerBinName, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -158,10 +228,15 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return emitErr(stderr, stdout, false, err)
 	}
+	st, err := server.OpenStore(resolved)
+	if err != nil {
+		return emitErr(stderr, stdout, false, err)
+	}
+	holder := server.NewConfigHolder(resolved, cfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := server.Serve(ctx, cfg, stdout); err != nil {
+	if err := server.Serve(ctx, holder, st, stdout); err != nil {
 		return emitErr(stderr, stdout, false, err)
 	}
 	return exitcode.OK
@@ -209,7 +284,8 @@ func printUsage(w io.Writer) {
 
 用法:
   %s [选项]                  启动常驻服务端（输出 %s 就绪信号）
-  %s init [选项]             显式初始化便携数据目录与持久密钥（已存在时报错冲突）
+  %s init [选项]             显式初始化便携数据目录与持久接入密钥
+  %s init-admin [选项]       本机亲手创建带密码的管理员账号（仅本机可用）
   %s version | --version     输出版本号
 
 选项:
@@ -219,14 +295,15 @@ func printUsage(w io.Writer) {
   --require-existing-config  要求前置配置与密钥已存在，未就绪时拒绝开启外部端口
 `, identity.ServerBinName, exitcode.AppVersion(), identity.ServerSummary,
 		identity.ServerBinName, identity.ReadySignalPrefix,
-		identity.ServerBinName, identity.ServerBinName,
+		identity.ServerBinName, identity.ServerBinName, identity.ServerBinName,
 		identity.ServerDataDirEnvVar, identity.DefaultListenAddr, identity.ServerListenEnvVar,
 		identity.ServerAdminEnvVar)
 }
 
 func printInitUsage(w io.Writer) {
-	_, _ = fmt.Fprintf(w, `用法: %s init [--data-dir <DIR>] [--listen <HOST:PORT>] [--admin-listen <HOST:PORT>] [--json]
+	_, _ = fmt.Fprintf(w, "用法: %s init [--data-dir <DIR>] [--listen <HOST:PORT>] [--admin-listen <HOST:PORT>] [--json]\n", identity.ServerBinName)
+}
 
-显式初始化便携数据目录与持久 Bearer 密钥；目录已初始化时返回冲突错误（退出码 6）。
-`, identity.ServerBinName)
+func printInitAdminUsage(w io.Writer) {
+	_, _ = fmt.Fprintf(w, "用法: %s init-admin [--data-dir <DIR>] --username <账号名> (--password <密码> | --password-file <路径|->) [--display-name <昵称>] [--bio <简介>] [--json]\n", identity.ServerBinName)
 }
