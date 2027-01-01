@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"eucli-cli-server-base-devtools/common/localinst"
-	"eucli-cli-server-base-devtools/common/preview"
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/localinst"
+	"eucli-link-devtools/common/preview"
+	"eucli-link-devtools/common/toolutil"
 )
 
 const (

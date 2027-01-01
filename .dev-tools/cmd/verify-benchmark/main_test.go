@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"eucli-cli-server-base-devtools/common/localinst"
+	"eucli-link-devtools/common/localinst"
 )
 
 type benchReport struct {

@@ -148,18 +148,16 @@ jobs:
           go test -race -count=1 ./...
           go -C .dev-tools test -race -count=1 ./...
 
-      - name: Verify cross-platform dual-binary builds (Linux)
+      - name: Verify cross-platform tri-binary builds (Linux)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           tmp_out="$(mktemp -d)"
           trap 'rm -rf "$tmp_out"' EXIT
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-service.exe" ./cmd/eucli-service
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-serviced.exe" ./cmd/eucli-serviced
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-service-amd64" ./cmd/eucli-service
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-serviced-amd64" ./cmd/eucli-serviced
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-service-arm64" ./cmd/eucli-service
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/eucli-serviced-arm64" ./cmd/eucli-serviced
-          "${tmp_out}/eucli-service-amd64" --version
-          "${tmp_out}/eucli-serviced-amd64" --version
+          for bin in eucli-link elink elink-adm; do
+            CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/${bin}.exe" "./cmd/${bin}"
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/${bin}-amd64" "./cmd/${bin}"
+            CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -buildvcs=false -ldflags="-s -w -buildid=" -o "${tmp_out}/${bin}-arm64" "./cmd/${bin}"
+            "${tmp_out}/${bin}-amd64" --version
+          done

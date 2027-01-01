@@ -10,7 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/toolutil"
 )
 
 // VersionSource records a single project version declared by a present manifest.

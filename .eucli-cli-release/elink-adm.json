@@ -1,0 +1,20 @@
+{
+  "id": "elink-adm",
+  "name": "elink-adm",
+  "description": "eucli-link 面向管理员的薄壳管理 CLI（多管理员并发登录、服务配置、密钥轮换与全局审计治理）",
+  "versionSource": "version.json",
+  "package": {
+    "windowsExecutable": "elink-adm.exe",
+    "linuxExecutable": "elink-adm",
+    "include": [
+      "README.md",
+      "CHANGELOG.md",
+      "docs/README.md",
+      "docs/overview.md",
+      "docs/admin.md"
+    ]
+  },
+  "verify": {
+    "versionArgs": ["--version"]
+  }
+}

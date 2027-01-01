@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"eucli-cli-server-base/internal/exitcode"
+	"eucli-link/internal/exitcode"
 )
 
 func TestResolvePrecedenceAndFailFast(t *testing.T) {

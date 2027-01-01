@@ -1,3 +1,3 @@
-module eucli-cli-server-base
+module eucli-link
 
 go 1.24

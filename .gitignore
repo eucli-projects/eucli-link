@@ -24,9 +24,10 @@ dist/
 build/
 coverage/
 
-# --- 以下由应用形态模板按需追加语言/构建忽略项 ---
+# --- eucli-link 三二进制构建产物与便携运行目录 ---
 *.exe
 *.out
 *.test
-eucli-service-data/
-eucli-serviced-data/
+eucli-link-data/
+elink-data/
+elink-adm-data/

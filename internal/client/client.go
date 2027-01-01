@@ -11,18 +11,19 @@ import (
 	"net/http"
 	"strings"
 
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/protocol"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
+	"eucli-link/internal/protocol"
 )
 
-const maxResponseBytes = 4 * 1024 * 1024
+const maxResponseBytes = 8 * 1024 * 1024
 
-// Client calls the persistent daemon server over HTTP with tiered timeout budgets.
-// Thin CLI NEVER spawns or starts the daemon server if unreachable.
+// Client calls the persistent eucli-link daemon server over HTTP with tiered timeout budgets.
+// Thin CLIs NEVER spawn or start the daemon server if unreachable.
 type Client struct {
 	baseURL    string
 	authKey    string
+	sessionTok string
 	transport  *http.Transport
 	httpClient *http.Client
 }
@@ -43,6 +44,13 @@ func New(baseURL, authKey string) *Client {
 	}
 }
 
+// WithSession returns a shallow copy carrying the account session token for authenticated routes.
+func (c *Client) WithSession(token string) *Client {
+	cp := *c
+	cp.sessionTok = strings.TrimSpace(token)
+	return &cp
+}
+
 // Close releases idle keep-alive connections held by the underlying transport.
 func (c *Client) Close() {
 	if c != nil && c.transport != nil {
@@ -50,7 +58,7 @@ func (c *Client) Close() {
 	}
 }
 
-// Ping verifies daemon reachability and Bearer authentication using the short probe budget.
+// Ping verifies daemon reachability and Bearer access key using the short probe budget.
 func (c *Client) Ping(ctx context.Context) (protocol.PingResponse, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, identity.ClientProbeTimeout)
 	defer cancel()
@@ -61,26 +69,10 @@ func (c *Client) Ping(ctx context.Context) (protocol.PingResponse, error) {
 	return out, nil
 }
 
-// Info retrieves daemon metadata and sample note state.
-func (c *Client) Info(ctx context.Context) (protocol.InfoResponse, error) {
+func (c *Client) request(ctx context.Context, method, path string, body any, dst any) error {
 	reqCtx, cancel := context.WithTimeout(ctx, identity.ClientRequestTimeout)
 	defer cancel()
-	var out protocol.InfoResponse
-	if err := c.doJSON(reqCtx, http.MethodGet, "/api/v1/info", nil, &out); err != nil {
-		return protocol.InfoResponse{}, err
-	}
-	return out, nil
-}
-
-// UpdateNote updates the server-side note with optimistic locking and optional dry-run preview.
-func (c *Client) UpdateNote(ctx context.Context, req protocol.UpdateNoteRequest) (protocol.UpdateNoteResponse, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, identity.ClientRequestTimeout)
-	defer cancel()
-	var out protocol.UpdateNoteResponse
-	if err := c.doJSON(reqCtx, http.MethodPut, "/api/v1/note", req, &out); err != nil {
-		return protocol.UpdateNoteResponse{}, err
-	}
-	return out, nil
+	return c.doJSON(reqCtx, method, path, body, dst)
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst any) error {
@@ -102,6 +94,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst 
 	}
 	if c.authKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.authKey)
+	}
+	if c.sessionTok != "" {
+		req.Header.Set(identity.SessionTokenHeader, c.sessionTok)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -143,8 +138,10 @@ func mapHTTPError(status int, body []byte) error {
 		msg = fmt.Sprintf("服务端返回 HTTP %d", status)
 	}
 	switch status {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusUnauthorized:
 		return exitcode.AuthErr(msg)
+	case http.StatusForbidden:
+		return exitcode.ForbiddenErr(msg)
 	case http.StatusNotFound:
 		return exitcode.NotFoundErr(firstNonEmpty(env.Code, "NOT_FOUND"), msg)
 	case http.StatusConflict:

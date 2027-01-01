@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"strings"
 
-	euclicliserverbase "eucli-cli-server-base"
+	euclilink "eucli-link"
 )
 
 const (
@@ -91,6 +91,10 @@ func AuthErr(msg string) *AppError {
 	return New(AuthFailed, "UNAUTHORIZED", msg)
 }
 
+func ForbiddenErr(msg string) *AppError {
+	return New(AuthFailed, "FORBIDDEN", msg)
+}
+
 func InternalErr(msg string, cause error) *AppError {
 	return Wrap(Internal, "INTERNAL_ERROR", msg, cause)
 }
@@ -111,7 +115,7 @@ func AppVersion() string {
 	var v struct {
 		Version string `json:"version"`
 	}
-	if err := json.Unmarshal(euclicliserverbase.EmbeddedVersion, &v); err == nil && strings.TrimSpace(v.Version) != "" {
+	if err := json.Unmarshal(euclilink.EmbeddedVersion, &v); err == nil && strings.TrimSpace(v.Version) != "" {
 		return strings.TrimSpace(v.Version)
 	}
 	return "0.0.0"

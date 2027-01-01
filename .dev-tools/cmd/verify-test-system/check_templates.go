@@ -11,7 +11,7 @@ import (
 	"sort"
 	"strings"
 
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/toolutil"
 )
 
 const (

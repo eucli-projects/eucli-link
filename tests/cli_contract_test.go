@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,10 +11,8 @@ import (
 	"strings"
 	"testing"
 
-	"eucli-cli-server-base/internal/cli"
-	"eucli-cli-server-base/internal/exitcode"
-	"eucli-cli-server-base/internal/identity"
-	"eucli-cli-server-base/internal/protocol"
+	"eucli-link/internal/exitcode"
+	"eucli-link/internal/identity"
 )
 
 func buildBin(t *testing.T, pkg, name string) string {
@@ -63,26 +59,28 @@ func runCLI(t *testing.T, bin, cwd, stdin string, env map[string]string, args ..
 	return stdout.String(), stderr.String(), code
 }
 
-func TestContractThinCLIZeroTransitiveServerDependency(t *testing.T) {
-	cmd := exec.Command("go", "list", "-f", "{{range .Deps}}{{println .}}{{end}}", "./cmd/eucli-service")
-	cmd.Dir = ".."
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		t.Fatalf("go list deps failed: %v\n%s", err, string(out))
-	}
-	for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		if strings.Contains(dep, "internal/server") {
-			t.Fatalf("thin CLI binary MUST NOT transitively import internal/server, found dep: %s", dep)
+func TestContractThinCLIsZeroTransitiveServerDependency(t *testing.T) {
+	for _, pkg := range []string{"./cmd/elink", "./cmd/elink-adm"} {
+		cmd := exec.Command("go", "list", "-f", "{{range .Deps}}{{println .}}{{end}}", pkg)
+		cmd.Dir = ".."
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("go list deps %s failed: %v\n%s", pkg, err, string(out))
+		}
+		for _, dep := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			if strings.Contains(dep, "internal/server") {
+				t.Fatalf("thin CLI %s MUST NOT transitively import internal/server, found dep: %s", pkg, dep)
+			}
 		}
 	}
 }
 
-func TestContractCLIPrinciplesAndNoHiddenServe(t *testing.T) {
-	cliBin := buildBin(t, "./cmd/eucli-service", identity.CLIBinName)
+func TestContractUserCLIPrinciplesAndNoHiddenServe(t *testing.T) {
+	cliBin := buildBin(t, "./cmd/elink", identity.UserCLIBinName)
 	emptyCWD := t.TempDir()
-	freshDataDir := filepath.Join(t.TempDir(), "cli-data")
+	freshDataDir := filepath.Join(t.TempDir(), "elink-data")
 
-	// 1. --version and --version --json report version.json single source of truth.
+	// 1. --version and --version --json report single source of truth version.
 	out, _, code := runCLI(t, cliBin, emptyCWD, "", nil, "--version")
 	if code != 0 || !strings.Contains(out, exitcode.AppVersion()) {
 		t.Fatalf("bad --version: code=%d out=%q", code, out)
@@ -92,9 +90,9 @@ func TestContractCLIPrinciplesAndNoHiddenServe(t *testing.T) {
 		t.Fatalf("bad --version --json: code=%d out=%q", code, out)
 	}
 
-	// 2. --help concise usage + offline guide topics + unknown guide flags rejected (exit 2).
+	// 2. --help concise usage + offline guide topics + unknown guide flags rejected.
 	out, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "--help")
-	if code != 0 || !strings.Contains(out, "guide") || !strings.Contains(out, "ping") {
+	if code != 0 || !strings.Contains(out, "guide") || !strings.Contains(out, "group") || !strings.Contains(out, "forum") || !strings.Contains(out, "inbox") {
 		t.Fatalf("bad --help: code=%d out=%q", code, out)
 	}
 	out, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "guide", "overview")
@@ -110,57 +108,43 @@ func TestContractCLIPrinciplesAndNoHiddenServe(t *testing.T) {
 		t.Fatalf("expected InvalidArgument (2) for unknown guide flag, got %d", code)
 	}
 
-	// 3. Strictly FORBIDS hidden `serve` subcommand inside thin CLI!
+	// 3. Strictly FORBIDS hidden `serve` subcommand inside thin user CLI.
 	_, errOut, code := runCLI(t, cliBin, emptyCWD, "", nil, "serve")
 	if code != exitcode.InvalidArgument || !strings.Contains(errOut, identity.ServerBinName) {
-		t.Fatalf("thin CLI must reject hidden serve with guidance to %s: code=%d stderr=%q", identity.ServerBinName, code, errOut)
+		t.Fatalf("elink must reject hidden serve: code=%d stderr=%q", code, errOut)
 	}
 
-	// 4. Dry-run add on non-existent dataDir must leave zero directory or lock file on disk.
+	// 4. Dry-run config set on non-existent dataDir must leave zero directory on disk.
 	secretKey := `k&|<>^$"secret-9999`
 	out, errOut, code = runCLI(t, cliBin, emptyCWD, secretKey, nil,
 		"--data-dir", freshDataDir, "--json",
-		"server", "add", "local", "--url", "http://127.0.0.1:18470", "--key-file", "-", "--dry-run")
+		"config", "set", "--url", "http://127.0.0.1:18490", "--key-file", "-", "--dry-run")
 	if code != 0 {
-		t.Fatalf("dry-run server add failed: code=%d out=%s err=%s", code, out, errOut)
+		t.Fatalf("dry-run config set failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	if _, statErr := os.Stat(freshDataDir); !os.IsNotExist(statErr) {
 		t.Fatalf("dry-run must NOT create dataDir on disk, statErr=%v", statErr)
 	}
 
-	// 5. Real add via stdin (--key-file -) with special shell characters, then verify masked output.
+	// 5. Real single-server config set via stdin masks plaintext key in output.
 	out, errOut, code = runCLI(t, cliBin, emptyCWD, secretKey, nil,
 		"--data-dir", freshDataDir, "--json",
-		"server", "add", "local", "--url", "http://127.0.0.1:18470", "--key-file", "-")
+		"config", "set", "--url", "http://127.0.0.1:18490", "--key-file", "-")
 	if code != 0 {
-		t.Fatalf("server add via stdin failed: code=%d out=%s err=%s", code, out, errOut)
+		t.Fatalf("config set via stdin failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	if strings.Contains(out, secretKey) {
-		t.Fatalf("server add JSON output must mask plaintext key: %s", out)
+		t.Fatalf("config set JSON output must mask plaintext key: %s", out)
 	}
 
-	// 6. Cross-mode, value-stealing, duplicate flag, and negative version rejections.
-	_, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "config", "set", "--url", "http://127.0.0.1:18470", "--key", "k")
-	if code != exitcode.InvalidArgument {
-		t.Fatalf("multi-server mode must reject config set, got %d", code)
-	}
+	// 6. Value-stealing flag and missing --account (strict no-default-account rule) rejected.
 	_, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", "--json", "config", "show")
 	if code != exitcode.InvalidArgument {
-		t.Fatalf("--data-dir --json must fail fast instead of creating ./--json, got %d", code)
+		t.Fatalf("--data-dir --json must fail fast, got %d", code)
 	}
-	_, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "server", "remove", "local", "--url", "http://127.0.0.1:18470")
+	out, errOut, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "--json", "group", "list")
 	if code != exitcode.InvalidArgument {
-		t.Fatalf("server remove must reject inapplicable --url flag, got %d", code)
-	}
-	_, _, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "server", "remove", "local", "--expected-version", "-1")
-	if code != exitcode.InvalidArgument {
-		t.Fatalf("negative --expected-version must fail with exit 2, got %d", code)
-	}
-
-	// 7. Multi-server mode strictly forbids implicit default server on ping!
-	out, errOut, code = runCLI(t, cliBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "--json", "ping")
-	if code != exitcode.InvalidArgument {
-		t.Fatalf("expected InvalidArgument when --server omitted in multi-server mode: code=%d out=%s err=%s", code, out, errOut)
+		t.Fatalf("omitting --account must fail with exit 2 (no implicit default account): code=%d out=%s err=%s", code, out, errOut)
 	}
 	var errEnv struct {
 		OK    bool `json:"ok"`
@@ -168,51 +152,56 @@ func TestContractCLIPrinciplesAndNoHiddenServe(t *testing.T) {
 			Code string `json:"code"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal([]byte(out), &errEnv); err != nil || errEnv.OK || errEnv.Error.Code != "TARGET_REQUIRED" {
-		t.Fatalf("expected JSON TARGET_REQUIRED error envelope, got: %s", out)
+	if err := json.Unmarshal([]byte(out), &errEnv); err != nil || errEnv.OK || errEnv.Error.Code != "ACCOUNT_REQUIRED" {
+		t.Fatalf("expected ACCOUNT_REQUIRED JSON error envelope, got: %s", out)
 	}
 
-	// 8. Zero CWD pollution invariant.
+	// 7. Zero CWD pollution invariant.
 	entries, err := os.ReadDir(emptyCWD)
 	if err != nil || len(entries) != 0 {
-		t.Fatalf("CLI polluted CWD: entries=%v err=%v", entries, err)
+		t.Fatalf("elink polluted CWD: entries=%v err=%v", entries, err)
 	}
 }
 
-func TestContractSingleServerModeEndToEnd(t *testing.T) {
-	validKey := "single-mode-" + strings.Repeat("9a8b", 6)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+validKey {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(protocol.PingResponse{OK: true, Version: exitcode.AppVersion(), Service: identity.ServerBinName})
-	}))
-	defer srv.Close()
+func TestContractAdminCLIPrinciplesAndNoHiddenServe(t *testing.T) {
+	admBin := buildBin(t, "./cmd/elink-adm", identity.AdminCLIBinName)
+	emptyCWD := t.TempDir()
+	freshDataDir := filepath.Join(t.TempDir(), "elink-adm-data")
 
-	dataDir := filepath.Join(t.TempDir(), "single-cli-data")
-	var out, errBuf bytes.Buffer
-
-	// Multi-server command `server list` must be rejected in ModeSingleServer.
-	if code := cli.RunWithMode([]string{"--data-dir", dataDir, "server", "list"}, nil, &out, &errBuf, identity.ModeSingleServer); code != exitcode.InvalidArgument {
-		t.Fatalf("expected InvalidArgument for server list in single-server mode, got %d", code)
+	// 1. Version, help, guide, and forbidden serve.
+	out, _, code := runCLI(t, admBin, emptyCWD, "", nil, "--version")
+	if code != 0 || !strings.Contains(out, exitcode.AppVersion()) {
+		t.Fatalf("bad admin --version: code=%d out=%q", code, out)
+	}
+	out, _, code = runCLI(t, admBin, emptyCWD, "", nil, "--help")
+	if code != 0 || !strings.Contains(out, "login") || !strings.Contains(out, "sessions") || !strings.Contains(out, "settings") {
+		t.Fatalf("bad admin --help: code=%d out=%q", code, out)
+	}
+	out, _, code = runCLI(t, admBin, emptyCWD, "", nil, "guide", "admin")
+	if code != 0 || !strings.Contains(out, identity.AdminCLIBinName) {
+		t.Fatalf("bad guide admin: code=%d out=%q", code, out)
+	}
+	_, errOut, code := runCLI(t, admBin, emptyCWD, "", nil, "serve")
+	if code != exitcode.InvalidArgument || !strings.Contains(errOut, identity.ServerBinName) {
+		t.Fatalf("elink-adm must reject hidden serve: code=%d stderr=%q", code, errOut)
 	}
 
-	// Configure sole server via config set, then ping directly without --server.
-	out.Reset()
-	errBuf.Reset()
-	code := cli.RunWithMode(
-		[]string{"--data-dir", dataDir, "config", "set", "--url", srv.URL, "--key-file", "-"},
-		strings.NewReader(validKey), &out, &errBuf, identity.ModeSingleServer,
-	)
-	if code != exitcode.OK {
-		t.Fatalf("single-server config set failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	// 2. Single-server config set via stdin masks key & omitting --account rejected.
+	secretKey := "adm-secret-key-8888"
+	out, errOut, code = runCLI(t, admBin, emptyCWD, secretKey, nil,
+		"--data-dir", freshDataDir, "--json",
+		"config", "set", "--url", "http://127.0.0.1:18490", "--key-file", "-")
+	if code != 0 || strings.Contains(out, secretKey) {
+		t.Fatalf("admin config set failed or leaked key: code=%d out=%s err=%s", code, out, errOut)
+	}
+	out, _, code = runCLI(t, admBin, emptyCWD, "", nil, "--data-dir", freshDataDir, "--json", "status")
+	if code != exitcode.InvalidArgument || !strings.Contains(out, "ACCOUNT_REQUIRED") {
+		t.Fatalf("elink-adm status without --account must return ACCOUNT_REQUIRED (exit 2): code=%d out=%s", code, out)
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	code = cli.RunWithMode([]string{"--data-dir", dataDir, "--json", "ping"}, nil, &out, &errBuf, identity.ModeSingleServer)
-	if code != exitcode.OK || !strings.Contains(out.String(), `"ok": true`) {
-		t.Fatalf("single-server direct ping failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	// 3. Zero CWD pollution invariant.
+	entries, err := os.ReadDir(emptyCWD)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("elink-adm polluted CWD: entries=%v err=%v", entries, err)
 	}
 }

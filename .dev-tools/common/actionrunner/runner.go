@@ -12,8 +12,8 @@ import (
 	"sort"
 	"strings"
 
-	"eucli-cli-server-base-devtools/common/localinst"
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/localinst"
+	"eucli-link-devtools/common/toolutil"
 )
 
 const (

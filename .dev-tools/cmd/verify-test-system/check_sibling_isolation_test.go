@@ -3,7 +3,7 @@ package main
 import (
 	"testing"
 
-	"eucli-cli-server-base-devtools/common/toolutil"
+	"eucli-link-devtools/common/toolutil"
 )
 
 func assertISO02At(t *testing.T, findings []toolutil.Finding, wantFile string, wantLine int) {

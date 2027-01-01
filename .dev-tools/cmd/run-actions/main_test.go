@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"eucli-cli-server-base-devtools/common/actionrunner"
+	"eucli-link-devtools/common/actionrunner"
 )
 
 func TestRunActionsHelpAndList(t *testing.T) {

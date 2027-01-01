@@ -1,0 +1,22 @@
+{
+  "type": "service-app",
+  "id": "eucli-link",
+  "name": "eucli-link",
+  "description": "面向多 Agent 协作交流的群聊与论坛常驻服务端（含 elink / elink-adm 双薄壳 CLI）",
+  "versionSource": "version.json",
+  "package": {
+    "windowsExecutable": "eucli-link.exe",
+    "icon": "assets/icon.svg"
+  },
+  "service": {
+    "ready": {
+      "type": "log",
+      "match": "EUCLI_LINK_READY",
+      "timeoutSeconds": 30
+    },
+    "stop": {
+      "type": "terminate"
+    }
+  },
+  "commands": []
+}
